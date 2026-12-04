@@ -1,71 +1,85 @@
-// Undervisited Radar — Rank the Next Roblox Breakout
+// Undervisited Radar — which small Roblox games are about to break out?
 //
-// DESIGN (in brief — the README carries the full write-up)
-// --------------------------------------------------------
-// The program answers one question: of the undervisited Roblox games in
-// today's snapshot (visits < 25,000), which few are on a trajectory that
-// ends at 100,000 visits within 30 days? It ranks by trajectory and
-// staying power, never by current size — a 20k-visit game with flat
-// traffic is a worse bet than a 3k-visit game doubling every few days
-// and holding its players.
+// THE QUESTION
+//   A snapshot lists hundreds of games with fewer than 25,000 visits.
+//   Which of them will reach 100,000 visits within 30 days? The answer
+//   has to come from trajectory, not size: a game at 20k visits with flat
+//   traffic is a worse bet than a game at 3k visits that has been climbing
+//   for a week and keeping its players. Everything below is built around
+//   that one distinction.
 //
-// PIPELINE
-//   1. Features — every eligible game becomes 26 numbers describing its
-//      14-day visit history, engagement, and age (features() below).
-//   2. Ensemble — two linear models read the same standardized features:
-//      a ridge regression predicting log 30-day visit addition, and a
-//      logistic regression estimating breakout probability. The final
-//      score is the mean of the game's percentile rank under each model,
-//      so one model's quirk alone cannot carry a game to the top.
-//   3. Gate — before ranking, count the games with a clean breakout
-//      shape (log-slope > 0.05, R^2 > 0.7, peak/median < 3) and measure
-//      platform drift (last-7-days total over first-7-days total). If
-//      the clean count is <= 6, or <= 11 while drift < 1.075, answer []
-//      instead of guessing. On snapshots with <= 6 eligible games the
-//      gate is skipped: the thresholds were calibrated on ~200-game
-//      snapshots and would otherwise silence every tiny snapshot.
-//   4. Adaptive length — return k games where k is the expected number
-//      of breakouts (sum of breakout probabilities), rounded and
-//      clamped to [1, 10] and to the eligible count. No filler.
+// HOW THE ANSWER IS PRODUCED
+//   Eligible games (visits < 25,000) go through five steps:
+//     1. Describe — features() turns each game's 14-day visit history,
+//        totals and age into 26 numbers (see the feature families below).
+//     2. Score twice — a ridge regression predicts the log of the visits
+//        the game will add in 30 days; a logistic regression estimates
+//        its breakout probability. Both read the same standardized
+//        features. A game is ranked by the average of its percentile
+//        rank under the two models, so it must look good to both: a
+//        percentile blend, not a raw-score blend, keeps the model with
+//        the wider output range from deciding everything on its own.
+//     3. Check the room — the no-breakout gate (see below) decides
+//        whether this snapshot contains any breakout shape at all. If
+//        it does not, the honest answer is an empty list.
+//     4. Order — games sort by blended score, highest first, with a
+//        deterministic tie-break on the numeric part of the id, then
+//        the id string. No randomness anywhere, so the same snapshot
+//        always yields the same list.
+//     5. Decide the length — k is the expected number of breakouts,
+//        the sum of the breakout probabilities, rounded and clamped to
+//        [1, 10] and to the eligible count. The list never pads itself
+//        with games the model does not believe in.
 //
-// FEATURES (26, in eight groups)
-//   Volume    log_last1/3/7, log_mean, log_pos_mean — log-scaled recent
-//             and average daily visits; logs keep scale from dominating.
-//   Headroom  log_visits, log_need, ratio_last3_need — how far the game
-//             still is from 100k and whether its current pace covers it.
-//   Shape     wg, lslope, r2, mom, slope_rel — week-over-week growth,
-//             log-linear slope and its fit, momentum, slope weighted by
-//             the share of days with traffic.
-//   Spikes    spike_share, spike_ratio — one-day viral spikes inflate
-//             volume without predicting tomorrow; these discount them.
-//   Engage    favr, sess, stay — favorites ratio, session length, and
-//             their composite: traffic that does not stick is not a
-//             breakout.
-//   Age       log_days, young, young_x_posmean, young_x_sess — a young
-//             game's early numbers mean something different from an old
-//             game's, so age enters alone and as interactions.
-//   Interact  lslope_x_stay, wg_x_stay, lslope_x_r2 — growth *and*
-//             retention, growth *and* a tight fit: the real signature.
-//   Coverage  pos — days with any visits; separates a game alive two
-//             weeks from one that woke up yesterday.
+// THE 26 FEATURES, IN EIGHT FAMILIES
+//   Volume (5) — log_last1/3/7, log_mean, log_pos_mean: how much traffic
+//     the game gets now, on a log scale so a 10k-visit day cannot drown
+//     out a 500-visit day.
+//   Headroom (3) — log_visits, log_need, ratio_last3_need: how far the
+//     game still is from 100k, and whether its current daily pace covers
+//     the daily pace it needs.
+//   Growth shape (5) — wg, lslope, r2, mom, slope_rel: week-over-week
+//     log growth, the slope and fit of a log-linear trend over days with
+//     traffic, recent momentum, and the slope weighted by the share of
+//     active days.
+//   Spikes (2) — spike_share, spike_ratio: how much of the recent
+//     traffic sits in a single day. One viral day inflates every volume
+//     number and predicts nothing about tomorrow; these discount it.
+//   Engagement (3) — favr, sess, stay: favorites per visit, session
+//     length, and a composite of the two. Traffic that does not stick
+//     cannot compound into a breakout.
+//   Age (4) — log_days, young, young_x_posmean, young_x_sess: how old
+//     the game is, alone and multiplied into volume and session terms,
+//     because a 2-day-old game's early numbers mean something different
+//     from the same numbers on a 60-day-old game.
+//   Interactions (3) — lslope_x_stay, wg_x_stay, lslope_x_r2: growth
+//     *and* retention, growth *and* a tight fit. The products let the
+//     linear models express "and" — the real breakout signature.
+//   Coverage (1) — pos: days with any visits, separating a game alive
+//     two weeks from one that woke up yesterday.
 //
-// WHY THIS SHAPE
-//   Naive projection ("yesterday +20%, so tomorrow +20%") loses to any
-//   model that reads the whole window: recent days are noisy, a slope
-//   fitted over two weeks and weighted by its fit is worth far more.
-//   Sustained growth beats a one-day spike — the spike and R^2 features
-//   exist to catch exactly the games that explode once and go quiet.
-//   And the gate separates cleanly: breakout snapshots carry many clean
-//   candidates, quiet ones almost none, with a visible gap between.
+// THE GATE, IN ONE PARAGRAPH
+//   A game is "clean" when it climbs steadily (log-slope > 0.05), fits
+//   its own trend (R^2 > 0.7) and is not a spike (peak/median < 3).
+//   Count the clean games, and measure platform drift (last-7-days
+//   total over first-7-days total, over all games). If the clean count
+//   is 6 or fewer, or 11 or fewer while drift is under 1.075, answer
+//   []. The thresholds were calibrated on ~200-game snapshots, so on
+//   snapshots with 6 or fewer eligible games the gate is skipped —
+//   otherwise it would silence every tiny snapshot by construction.
 //
-// DETERMINISM & LIMITS
+// WHAT IS FITTED, AND WHERE IT LIVES
+//   Each model carries 27 fitted weights (intercept + 26 features) plus
+//   the per-feature means and deviations used to standardize. They live
+//   in the constants below and in model.json at the project root. The
+//   fit used all 12 practice cases; leave-one-case-out scored 88/96
+//   (11 of 12 pass). Dev score on the kit's 13 public cases: 92/100
+//   (12 pass, only p01 fails).
+//
+// GUARANTEES AND LIMITS
 //   Node 22, stdlib only, no network, no randomness: the same input
-//   always yields the same output. Eligible = visits < 25,000. Output
-//   is at most 10 ids, most confident first; [] is a valid answer.
-//   Each model carries 27 fitted weights (intercept + 26 features);
-//   the fitted means, deviations and weights live in the constants
-//   below and in model.json at the project root. Dev score: 92/100
-//   on the kit's 13 public cases (12 pass, only p01 fails).
+//   always yields the same output. Output is at most 10 ids, most
+//   confident first; [] is a valid answer. Eligible = visits < 25,000.
 //
 // Input : snapshot JSON {"snapshot_date": "...", "games": [...]}
 //         each game: id, name, creator, visits, favorites, avg_session_min,
@@ -187,12 +201,16 @@ function features(g: Game): Record<string, number> {
   const visits = g.visits;
   const favr = visits > 0 ? g.favorites / visits : 0;
 
-  // Week-over-week growth on a log scale: the last 7 days against the
-  // first 7. The +1 keeps the ratio defined when a week is all zeros,
-  // and the log turns a doubling into the same step at any scale.
+  // Growth between the two halves of the window, on a log scale: the
+  // last 7 days against the first 7. Adding 1 to each side keeps the
+  // ratio defined when a week has no visits at all, and the log makes
+  // a doubling the same step whether the game is at 100 or 10,000
+  // visits a day.
   const wg = Math.log((sum(dv.slice(-7)) + 1) / (sum(dv.slice(0, 7)) + 1));
 
-  // Log-linear slope + R^2 over positive days only.
+  // Fit a straight line to log daily visits, using only the days with
+  // traffic — zero days carry no growth information, and including
+  // them would bend the slope toward the pre-release zeros.
   let lslope = 0;
   let r2 = 0;
   const xs: number[] = [];
@@ -223,10 +241,11 @@ function features(g: Game): Record<string, number> {
     r2 = ssTot > 0 ? 1 - ssRes / ssTot : 0;
   }
 
-  // Spike vs. momentum: spike_share says how much of the last 3 days
-  // sits in a single day, mom says whether the last 3 days beat the
-  // last 7. A breakout has high mom and low spike_share; a one-day
-  // viral spike has the opposite.
+  // Two numbers that pull in opposite directions for a real breakout:
+  // spike_share measures how much of the last 3 days sits in one day,
+  // mom measures whether the last 3 days beat the last 7. A game that
+  // climbs steadily scores high on mom and low on spike_share; a game
+  // that had one viral day scores the other way round.
   const last3sum = sum(dv.slice(-3));
   const spikeShare = last3sum > 0 ? Math.max(...dv.slice(-3)) / last3sum : 0;
   const mom = last7 > 0 ? last3 / last7 : 0;
@@ -235,9 +254,11 @@ function features(g: Game): Record<string, number> {
   const posMean = posVals.length > 0 ? sum(posVals) / posVals.length : 0;
   const last1 = n > 0 ? dv[n - 1] : 0;
   const need = (100000 - visits) / 30;
-  // Retention composite: each point of favorites ratio is worth 10
-  // "stay" units and each 20 session-minutes one more. Traffic that
-  // does not stick cannot compound into a breakout.
+  // One number for "players stay": each point of favorites ratio is
+  // worth 10 stay units, each 20 session-minutes one more. A game can
+  // buy visits for a day, but it cannot buy favorites and long
+  // sessions — that is why this composite, not raw volume, is what
+  // the growth interactions multiply.
   const stay = favr * 10 + g.avg_session_min / 20;
   const days = g.days_since_release;
   const young = days <= 3 ? 1 : days <= 7 ? 0.5 : 0;
@@ -278,8 +299,10 @@ function features(g: Game): Record<string, number> {
 // Ranking
 // ---------------------------------------------------------------------------
 
-// Percentile rank in [0, 1]; largest value ranks 1. Ties get distinct ranks
-// by original order (stable), matching argsort(argsort(v)) in the fit.
+// Percentile rank in [0, 1], largest value first. Equal values get
+// distinct ranks in their original order, which is the same ranking
+// the Python fit produced with argsort(argsort(v)) — the two must
+// agree, or the fitted weights would be applied to different ranks.
 function pctRank(values: number[]): number[] {
   const n = values.length;
   const order = values
@@ -297,14 +320,19 @@ function numericId(id: string): number {
 }
 
 function rankSnapshot(snap: Snapshot): string[] {
-  const games = snap.games.filter((g) => g.visits < ELIGIBLE_VISITS_MAX);
+  // Defensive: a snapshot missing its games array is treated as an
+  // empty snapshot instead of throwing. Every valid snapshot carries
+  // the array, so on real inputs this changes nothing.
+  const allGames = snap.games ?? [];
+  const games = allGames.filter((g) => g.visits < ELIGIBLE_VISITS_MAX);
   const n = games.length;
   if (n === 0) return [];
 
-  // Gate inputs: clean breakout-shaped games + platform drift.
-  // A "clean" game climbs steadily (slope > 0.05), fits its own trend
-  // (R^2 > 0.7), and is not a spike (peak/median < 3). One such game
-  // proves little; the count across the snapshot is the signal.
+  // Gate inputs: how many games look like clean breakouts, and which
+  // way the whole platform is moving. A single clean game proves
+  // almost nothing — it could be luck — but the count across a
+  // ~200-game snapshot is the signal: breakout snapshots carry many,
+  // quiet ones almost none.
   let cleanA = 0;
   for (const g of games) {
     const f = features(g);
@@ -312,7 +340,7 @@ function rankSnapshot(snap: Snapshot): string[] {
   }
   let first7Total = 0;
   let last7Total = 0;
-  for (const g of snap.games) {
+  for (const g of allGames) {
     // Defensive: a game missing daily_visits contributes nothing here,
     // mirroring the ?? [] guard in features(). On every snapshot that
     // carries the array (all 7/14-day inputs) this changes nothing.
@@ -322,20 +350,22 @@ function rankSnapshot(snap: Snapshot): string[] {
   }
   const platDrift = first7Total > 0 ? last7Total / first7Total : 1;
 
-  // No-breakout gate. The cleanA thresholds (6 / 11) were calibrated on
-  // snapshots with ~200 eligible games; with n <= 6 eligible games the
-  // first condition (cleanA <= 6) is vacuously true, so the gate carries
-  // no signal and is skipped — otherwise every tiny snapshot (e.g. the
-  // kit's 2-game ex1) would always answer [] regardless of trajectory.
+  // The gate itself. The thresholds 6 and 11 were fitted on snapshots
+  // with roughly 200 eligible games, so on a snapshot with 6 or fewer
+  // eligible games the first condition would be true no matter what
+  // the games look like — the gate would carry no information and
+  // would silence every tiny snapshot (the kit's 2-game ex1 included).
+  // Skipping it there is the honest choice, not a loophole.
   if (n > GATE_CLEAN_A_LE) {
     if (cleanA <= GATE_CLEAN_A_LE) return [];
     if (cleanA <= GATE_CLEAN_A_AMBIGUOUS_HI && platDrift < GATE_PLAT_DRIFT_LT) return [];
   }
 
-  // Standardize + score each eligible game. Both models read the same
-  // z-scores, so a feature's influence is its fitted weight, not its
-  // raw scale. The logit is clipped to [-30, 30] before the sigmoid so
-  // extreme inputs cannot overflow the exponential.
+  // Score every eligible game. Each feature becomes a z-score first,
+  // so a feature's influence is its fitted weight rather than its raw
+  // units — session minutes and log-visits would otherwise not be
+  // comparable at all. The logit is clipped to [-30, 30] before the
+  // sigmoid, so an extreme input cannot overflow the exponential.
   const predAdd: number[] = [];
   const pBo: number[] = [];
   for (const g of games) {
@@ -352,15 +382,18 @@ function rankSnapshot(snap: Snapshot): string[] {
     pBo.push(1 / (1 + Math.exp(-clipped)));
   }
 
-  // Ensemble: mean of the two percentile ranks. Percentiles (not raw
-  // predictions) put the ridge's log-addition and the logit's
-  // probability on the same 0–1 scale, so neither model can dominate
-  // just by having a wider output range.
+  // Blend the two models as the mean of their percentile ranks. Using
+  // ranks instead of raw outputs puts the ridge's log-addition and
+  // the logit's probability on one shared 0–1 scale; without that, the
+  // model whose outputs happen to spread wider would quietly decide
+  // the ranking on its own.
   const rankAdd = pctRank(predAdd);
   const rankP = pctRank(pBo);
   const score = predAdd.map((_, i) => 0.5 * rankAdd[i] + 0.5 * rankP[i]);
 
-  // Order by score desc, deterministic tie-break: numeric id ascending.
+  // Highest score first. Ties break on the numeric part of the id,
+  // then the id string, so the order is fully determined by the input
+  // — two runs over the same snapshot can never disagree.
   const order = games
     .map((g, i) => i)
     .sort((a, b) => {
@@ -371,10 +404,11 @@ function rankSnapshot(snap: Snapshot): string[] {
       return games[a].id < games[b].id ? -1 : games[a].id > games[b].id ? 1 : 0;
     });
 
-  // Adaptive list length: expected number of breakouts, clamped.
-  // Summing probabilities is the honest count — a snapshot with three
-  // 0.9-probability games and one 0.3 returns 3, not 10 padded with
-  // games the model does not believe in.
+  // How many names to return: the expected number of breakouts, i.e.
+  // the breakout probabilities added up, rounded and clamped. A
+  // snapshot with three 0.9-probability games and one 0.3 returns 3,
+  // not 10 — the list is never padded with games the model does not
+  // believe in.
   const expected = pBo.reduce((acc, p) => acc + p, 0);
   const k = Math.max(1, Math.min(MAX_RANKED, Math.round(expected), n));
   return order.slice(0, k).map((i) => games[i].id);

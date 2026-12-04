@@ -239,9 +239,15 @@ function rankSnapshot(snap: Snapshot): string[] {
   }
   const platDrift = first7Total > 0 ? last7Total / first7Total : 1;
 
-  // No-breakout gate.
-  if (cleanA <= GATE_CLEAN_A_LE) return [];
-  if (cleanA <= GATE_CLEAN_A_AMBIGUOUS_HI && platDrift < GATE_PLAT_DRIFT_LT) return [];
+  // No-breakout gate. The cleanA thresholds (6 / 11) were calibrated on
+  // snapshots with ~200 eligible games; with n <= 6 eligible games the
+  // first condition (cleanA <= 6) is vacuously true, so the gate carries
+  // no signal and is skipped — otherwise every tiny snapshot (e.g. the
+  // kit's 2-game ex1) would always answer [] regardless of trajectory.
+  if (n > GATE_CLEAN_A_LE) {
+    if (cleanA <= GATE_CLEAN_A_LE) return [];
+    if (cleanA <= GATE_CLEAN_A_AMBIGUOUS_HI && platDrift < GATE_PLAT_DRIFT_LT) return [];
+  }
 
   // Standardize + score each eligible game.
   const predAdd: number[] = [];

@@ -111,7 +111,12 @@ function sum(values: number[]): number {
 }
 
 function features(g: Game): Record<string, number> {
-  const dv = g.daily_visits;
+  // Defensive guard: a daily_visits array shorter than 3 entries has no
+  // defined last-3 window, so treat the missing (oldest) days as 0 by
+  // left-padding to length 3. Arrays with >= 3 entries are used as-is,
+  // so behaviour on the normal 7/14-day snapshots is identical.
+  const raw = g.daily_visits ?? [];
+  const dv = raw.length >= 3 ? raw : [...Array(3 - raw.length).fill(0), ...raw];
   const n = dv.length;
   const last3 = sum(dv.slice(-3)) / 3;
   const last7 = sum(dv.slice(-7)) / 7;
